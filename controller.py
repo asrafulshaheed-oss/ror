@@ -3677,6 +3677,18 @@ Ctrl+Z cancels it on the client."""
             return self._frame(msg)
         if not self._is_mine(msg):
             return False
+        if mtype == 'search_chunk':
+            # A search streams its findings while it runs; print each chunk
+            # as-is (the client already formatted it exactly like search.py).
+            data = msg.get('data', '')
+            if isinstance(data, str) and data:
+                self.link.say(data.rstrip('\n'))
+            return True
+        if mtype == 'search_done':
+            code = msg.get('exit_code')
+            self.succeeded = not (isinstance(code, int) and code != 0)
+            self.done.set()
+            return True
         if mtype == 'transfer_progress':
             if self.transfer is not None:
                 try:
@@ -7067,6 +7079,9 @@ OPTION_ROWS = [
     ('connect session <N>', 'Older name for "session <N>" - same switch.'),
     ('cd <dir>', "Change the client's working directory; it persists."),
     ('<shell command>', "Run it on the client, in that OS's own shell."),
+    ('search "<query>" [opts]', 'Search file contents, file names and folder names on the client.'),
+    ('search "<query>" -t system', 'Search the whole client system (all drives/mounts).'),
+    ('search -h', 'Every search.py option (-i, -W, -a, --no-hidden, -j, -m, ...).'),
     ('download <client_path> [save_as]', 'Copy a file from the client to this machine.'),
     ('download --multi <path> <path>...', 'Download several files/folders at once.'),
     ('upload <local_path> [<path>...]', 'Upload one or many files/folders (globs work).'),
@@ -7162,6 +7177,9 @@ def _print_help():
     print("[+] Type 'show options' for a two-column cheat sheet of every")
     print("    command, plus the terminal commands of each client OS.")
     print("[+] Shell commands run on the client (cd persists now).")
+    print("[+]                   search \"<query>\" [opts]        (contents/file/folder names on the client)")
+    print("[+]                   search \"<query>\" -t system     (search the whole client system)")
+    print("[+]                   search -h                         (all search.py options)")
     print("[+] Extra commands:  shell                          (interactive shell on the client)")
     print("[+]                   screenshare [fps] [seconds]   (live view opens in your browser)")
     print("[+]                   screenshot [save_as]           (one picture from the client)")
@@ -7460,6 +7478,21 @@ def _serve_one_command(link, line):
     if line in ('persist', 'unpersist'):
         op = Op('simple', next_request_id(), label=line)
         if ask(link, op, {'type': line}, cancelable=False, backgroundable=False) == 'dead':
+            return 'rescan'
+        return 'keep'
+    if line == 'search' or line.startswith('search '):
+        # The whole search.py feature set runs on the client; this command is
+        # only the thin bridge (search "help" -t system searches the machine).
+        search_line = line[len('search'):].strip()
+        if not search_line:
+            print('[!] Usage: search "<query>" [options] ["> <target>" ...]')
+            print('    Example: search "help" -t system')
+            print('    Type "search -h" for every search.py option.')
+            return 'keep'
+        label = 'search ' + (search_line if len(search_line) <= 50
+                             else search_line[:47] + '...')
+        op = Op('search', next_request_id(), label=label)
+        if ask(link, op, {'type': 'search', 'line': search_line}) == 'dead':
             return 'rescan'
         return 'keep'
     if line == 'shell':
@@ -8651,7 +8684,7 @@ dispatch table the terminal prompt uses."""
                 'download-folder', 'upload', 'uploaddir', 'upload-dir',
                 'uploadfolder', 'upload-folder', 'upex', 'persist',
                 'unpersist', 'screenshot', 'screenshare', 'shell', 'cancel',
-                'exit', 'quit', 'show')
+                'search', 'exit', 'quit', 'show')
     if head in specials or line.rstrip().endswith('&'):
         return _serve_one_command(link, line)
     _gui_run_client_command(link, line)
@@ -8865,6 +8898,18 @@ class _QuietOp(Op):
             return self._frame(msg)
         if not self._is_mine(msg):
             return False
+        if mtype == 'search_chunk':
+            data = msg.get('data', '')
+            if isinstance(data, str) and data:
+                if self.result is None or self.result[0] != 'output':
+                    self.result = ('output', '')
+                self.result = ('output', self.result[1] + data)
+            return True
+        if mtype == 'search_done':
+            code = msg.get('exit_code')
+            self.succeeded = not (isinstance(code, int) and code != 0)
+            self.done.set()
+            return True
         if mtype in ('transfer_progress', 'transfer_begin', 'transfer_entries',
                      'transfer_file_begin', 'transfer_chunk',
                      'transfer_file_end', 'transfer_abort', 'transfer_end'):
