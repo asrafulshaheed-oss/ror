@@ -106,6 +106,11 @@ SCREEN_SEND_TIMEOUT = 30      # seconds a send may stall before we give up
 SCREEN_DEFAULT_FPS = 12       # default pace; a share must not flood a tunnel
 FRAME_ACK_WINDOW = 2          # max frames in flight when the controller acks
 FRAME_ACK_STALL = 6.0         # no ack for this long -> continue (old controller)
+# screenshot-render: one silent picture every N seconds (0.5 s .. 1 h).  The
+# controller clamps too; the client clamps again so a hand-written request can
+# never spin a capture loop or sleep for days.
+SCREENSHOT_RENDER_MIN_INTERVAL = 0.5
+SCREENSHOT_RENDER_MAX_INTERVAL = 3600.0
 # One stable id per client process.  The controller uses it to recognise a
 # reconnect of the same machine, keep its session number and replace the old
 # (possibly half-dead) link immediately instead of opening an inactive session.
@@ -3081,14 +3086,21 @@ def _wait_frame_credit(stop_event):
 
 
 def _sleep_until(deadline, stop_event):
-    """Sleep to an absolute monotonic deadline, waking quickly for Stop."""
+    """Sleep to an absolute monotonic deadline, waking instantly for Stop.
+
+    A screenshot-render interval can be minutes long.  The old 50 ms poll was
+    pure waste at that scale, so a real ``Event.wait()`` blocks once (a futex,
+    no CPU) and is still woken the moment Ctrl+Z/Ctrl+B sets the stop event.
+    The 12 fps share path behaves the same, with a tighter stop latency."""
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return True
-        if stop_event is not None and stop_event.is_set():
+        if stop_event is None:
+            time.sleep(remaining)
+            return True
+        if stop_event.wait(remaining):
             return False
-        time.sleep(min(0.05, remaining))
 
 
 def _send_frame(conn, jpeg):
@@ -3105,21 +3117,61 @@ def _send_frame(conn, jpeg):
         _send_chunked(conn, jpeg)
 
 
-def stream_screen(conn, fps=None, stop_event=None, req_id=None):
+def _stream_interval(fps, interval):
+    """Turn a request's pacing into seconds between frames.
+
+    ``interval`` (screenshot-render) is a number of seconds and wins when it
+    is valid.  The legacy ``fps`` value keeps its exact old meaning (1..60
+    frames per second), so a normal screen share cannot change behaviour.
+    None/invalid/garbage means "use the default share pace"."""
+    if interval is not None:
+        try:
+            value = float(interval)
+        except (TypeError, ValueError):
+            value = 0.0
+        if value > 0:
+            return max(SCREENSHOT_RENDER_MIN_INTERVAL,
+                       min(value, SCREENSHOT_RENDER_MAX_INTERVAL))
+    if fps:
+        try:
+            value = float(fps)                  # "2.5" is valid, not just "2"
+            return 1.0 / max(1.0, min(value, 60.0))
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _render_interval(value):
+    """Validate a screenshot_render request's interval (seconds).
+
+    A missing / non-numeric / zero / negative / NaN value becomes the 1 s
+    default and is clamped to 0.5..3600 s.  This keeps the request in render
+    mode and paced even if it was hand-written or came from an older
+    controller; it can never become a 12 fps share or a 0-interval loop."""
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return 1.0
+    if not (seconds > 0):           # also rejects NaN
+        return 1.0
+    return max(SCREENSHOT_RENDER_MIN_INTERVAL,
+               min(seconds, SCREENSHOT_RENDER_MAX_INTERVAL))
+
+
+def stream_screen(conn, fps=None, stop_event=None, req_id=None, interval=None):
     """Capture this machine's screen and stream it to the controller as JPEG
     frames until stop_event is set or the connection breaks.
 
     This runs in its own thread, so the controller can keep sending commands
     while the screen is shared (that is what its Ctrl+B/'jobs' feature is for).
     The final message carries the id of the request that started the stream,
-    so the controller knows exactly which operation ended."""
-    interval = None
-    if fps:
-        try:
-            value = float(fps)                  # "2.5" is valid, not just "2"
-            interval = 1.0 / max(1.0, min(value, 60.0))
-        except (TypeError, ValueError):
-            interval = None
+    so the controller knows exactly which operation ended.
+
+    ``interval`` is the screenshot-render mode: one silent picture every N
+    seconds (clamped to 0.5..3600).  Everything else - JPEG frames, acks,
+    pacing, adaptive quality - is the same pipeline as a live share."""
+    render_mode = interval is not None
+    interval = _stream_interval(fps, interval)
 
     failed = False
     last_size = None
@@ -3213,9 +3265,10 @@ def stream_screen(conn, fps=None, stop_event=None, req_id=None):
         _stream_ack_end(req_id)
 
     if not failed:
+        note = ('[client] screenshot render stopped' if render_mode
+                else '[client] screen share stopped')
         try:
-            send_msg(conn, {'type': 'output', 'id': req_id,
-                            'data': '[client] screen share stopped'})
+            send_msg(conn, {'type': 'output', 'id': req_id, 'data': note})
         except OSError:
             pass
 
@@ -3245,10 +3298,10 @@ def stop_stream(wait=1.5):
     return True
 
 
-def _stream_worker(conn, fps, stop_event, req_id):
-    """Thread body for one screen share."""
+def _stream_worker(conn, fps, stop_event, req_id, interval=None):
+    """Thread body for one screen share or one screenshot-render stream."""
     try:
-        stream_screen(conn, fps, stop_event, req_id)
+        stream_screen(conn, fps, stop_event, req_id, interval=interval)
     except Exception as e:
         print('[!] screen share stopped: {}'.format(e))
         # A frame/JSON write can fail after a partial payload. The control
@@ -11446,6 +11499,37 @@ def main():
                             STREAM['id'] = None
                         send_msg(client_socket, {'type': 'error', 'id': req_id,
                                                  'data': 'screenshare: {}'.format(e)})
+                    continue
+
+                if mtype == 'screenshot_render':
+                    # One silent capture every N seconds, shown in the
+                    # controller's browser exactly like a live share.  It uses
+                    # the same frame/ack/viewer machinery; only the pace is an
+                    # interval instead of an fps.  One stream at a time.
+                    stop_stream()
+                    stream_stop = threading.Event()
+                    raw_interval = _render_interval(msg.get('interval'))
+                    stream_thread = threading.Thread(
+                        target=_stream_worker,
+                        args=(client_socket, None, stream_stop, req_id,
+                              raw_interval),
+                        name='screenshot-render', daemon=True)
+                    with STREAM_LOCK:
+                        STREAM['stop'] = stream_stop
+                        STREAM['thread'] = stream_thread
+                        STREAM['id'] = req_id
+                    print('[+] Screenshot render started (every {:g}s)'.format(
+                        raw_interval))
+                    try:
+                        stream_thread.start()
+                    except Exception as e:
+                        # Never leave STREAM thinking a stream is running.
+                        with STREAM_LOCK:
+                            STREAM['stop'] = None
+                            STREAM['thread'] = None
+                            STREAM['id'] = None
+                        send_msg(client_socket, {'type': 'error', 'id': req_id,
+                                                 'data': 'screenshot render: {}'.format(e)})
                     continue
 
                 if mtype == 'screenshare_stop':
