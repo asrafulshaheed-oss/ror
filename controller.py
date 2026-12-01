@@ -5,6 +5,7 @@
 #                   jobs/stop; several clients
 #                   as numbered sessions with 'session' / 'connect session N';
 #                   'show options' prints a two-column command cheat sheet;
+#                   server add/remove/disable/enable/list manages all 5 links;
 #                   'exit' leaves only this controller (clients reconnect),
 #                   'exit session N' / 'exit session all' stop those client
 #                   links on this controller (other servers may keep running);
@@ -7159,7 +7160,10 @@ OPTION_ROWS = [
     ('server add --http <ip>', 'Same over HTTP; use --tcp <ip> <port> for raw TCP.'),
     ('server remove <ip>', 'Stop using that server (not the one this session '
                            'came from).'),
-    ('server list', 'Every server this client connects to, and its status.'),
+    ('server disable <ip>', 'Stop connecting to that server; it stays saved and '
+                            'listed as disabled.'),
+    ('server enable <ip>', 'Start connecting to a disabled server again.'),
+    ('server list', 'Every server this client uses, including disabled ones.'),
     ('exit | quit', 'Leave the CONTROLLER only - clients keep running and '
                     'reconnect when it is back.'),
     ('exit session <N>', "Stop this controller's session with client N for "
@@ -7211,6 +7215,9 @@ def _print_options():
     print()
     _print_table(OPTION_ROWS)
     print()
+    print("[+] A disabled server stays in the list and in the saved config;")
+    print("    'server enable <ip>' starts knocking at it again.")
+    print()
     print("[+] Plain commands are run by the CLIENT's own terminal/shell,")
     print('    so use the commands of that operating system:')
     print()
@@ -7249,6 +7256,7 @@ def _print_help():
     print("[+]                   server add --https <ip>      (one more controller; max 5, all at once)")
     print("[+]                   server add --http <ip>       (or --tcp <ip> <port> for raw TCP)")
     print("[+]                   server remove <ip> | server list  (manage this client's servers)")
+    print("[+]                   server disable <ip> | server enable <ip>  (pause/resume a server)")
     print("[+]                   download <client_path> [save_as]  |  upload <path> [<path>...]")
     print("[+]                   upload <path> -all                (every session)")
     print("[+]                   upload <path> --windows-all       (or --linux-all / --mac-all)")
@@ -7285,8 +7293,10 @@ def _print_server_usage():
     print("    server add --http <ip[:port]>     one more controller over HTTP (default 80)")
     print("    server add --tcp <ip> <port>      one more controller over raw TCP/TLS")
     print("    server remove [--scheme] <ip>     stop using that server (port optional)")
-    print("    server list                       every server this client uses")
-    print("    Up to 5 servers; every one is connected at the same time.")
+    print("    server disable <ip>               stop connecting; it stays saved and listed")
+    print("    server enable <ip>                start connecting to it again")
+    print("    server list                       every server, including disabled ones")
+    print("    Up to 5 servers; every enabled one is connected at the same time.")
     print("    The port is optional for --https/--http and required for --tcp.")
 
 
@@ -7294,10 +7304,10 @@ def _run_server_command(link, line):
     """'server ...' management on this client's saved server list.
 
     The CLIENT is authoritative: it owns the list and enforces the five-server
-    cap, duplicate addresses and 'you cannot remove your own server'.  This
-    function only validates the syntax and forwards the request over the same
-    request/reply path as every other command; the client's answer is printed
-    by the normal op reader.
+    cap, duplicate addresses, 'you cannot remove your own server' and 'you
+    cannot disable your own server'.  This function only validates the syntax
+    and forwards the request over the same request/reply path as every other
+    command; the client's answer is printed by the normal op reader.
     """
     parts = split_args(line)
     if len(parts) < 2 or parts[1].lower() in ('-h', '--help', 'help', '?'):
@@ -7371,6 +7381,30 @@ def _run_server_command(link, line):
         request = {'type': 'server_remove', 'scheme': scheme or 'auto',
                    'host': host, 'port': port}
         label = 'server remove {}'.format(host)
+    elif action in ('disable', 'enable'):
+        if scheme is not None and scheme not in SERVER_ADD_SCHEMES:
+            print("[!] Unknown scheme --{}. Use --https, --http or --tcp."
+                  .format(scheme))
+            return 'keep'
+        if len(parts) < index + 1:
+            print("[!] server {} needs the server's address.".format(action))
+            _print_server_usage()
+            return 'keep'
+        host = parts[index]
+        # No port is needed: disable/enable match by host only.  Accept one
+        # anyway so a copied 'add'/'remove' line keeps working.
+        if len(parts) == index + 2:
+            try:
+                int(parts[index + 1])
+            except ValueError:
+                print("[!] Unexpected argument '{}'; use only the server's "
+                      "address.".format(parts[index + 1]))
+                return 'keep'
+        elif len(parts) > index + 2:
+            print("[!] Usage: server {} <ip>".format(action))
+            return 'keep'
+        request = {'type': 'server_' + action, 'host': host}
+        label = 'server {} {}'.format(action, host)
     else:
         _print_server_usage()
         return 'keep'

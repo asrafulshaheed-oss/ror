@@ -595,6 +595,35 @@ def _server_key(entry):
     return _normalize_server_host((entry or {}).get('host'))
 
 
+def _normalize_enabled(value=True):
+    """Config/CLI 'enabled' flag, tolerant of old or hand-edited files."""
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() not in (
+            '0', 'false', 'no', 'off', 'disabled')
+    return bool(value)
+
+
+def _server_enabled(entry):
+    return _normalize_enabled((entry or {}).get('enabled', True))
+
+
+def _server_request_key(raw_host):
+    """Host key for remove/disable/enable: address, port and scheme ignored."""
+    raw = str(raw_host or '').strip()
+    if not raw:
+        raise ValueError('server address is empty')
+    try:
+        parsed_host, _port, _scheme = _parse_address(raw)
+        key = _normalize_server_host(parsed_host)
+    except (ValueError, OSError):
+        key = _normalize_server_host(raw)
+    if not key:
+        raise ValueError('server address is empty')
+    return key
+
+
 class LinkState:
     """All mutable state owned by one controller link.
 
@@ -11424,12 +11453,15 @@ def _validate_server_host(host):
     return host
 
 
-def _make_server_entry(scheme, host, port=None, require_port=False):
+def _make_server_entry(scheme, host, port=None, require_port=False,
+                       enabled=True):
     """Normalize one server_add/config entry.
 
     Accepts the scheme separately (the normal command) or a pasted URL in
     ``host``.  The host is the identity used for duplicate/self checks; the
-    scheme and port are connection details only.
+    scheme and port are connection details only.  ``enabled`` is deliberately
+    kept in the entry so a disabled server survives the config round-trip
+    without adding a second lookup structure.
     """
     scheme = str(scheme or 'auto').strip().lower()
     while scheme.startswith('-'):
@@ -11470,7 +11502,8 @@ def _make_server_entry(scheme, host, port=None, require_port=False):
     if not 1 <= parsed_port <= 65535:
         raise ValueError('invalid server port')
     _validate_server_host(parsed_host)
-    return {'scheme': scheme, 'host': parsed_host, 'port': parsed_port}
+    return {'scheme': scheme, 'host': parsed_host, 'port': parsed_port,
+            'enabled': _normalize_enabled(enabled)}
 
 
 def _server_display(entry):
@@ -11536,7 +11569,8 @@ def _load_servers(path=None):
                 entry = _make_server_entry(
                     item.get('scheme') or item.get('transport') or 'auto',
                     item.get('host') or item.get('ip') or item.get('address'),
-                    item.get('port'))
+                    item.get('port'),
+                    enabled=item.get('enabled', True))
             else:
                 continue
         except (ValueError, OSError):
@@ -11622,6 +11656,8 @@ class ServerManager:
                 self._start_locked(state)
 
     def _start_locked(self, state):
+        if not _server_enabled(state.entry):
+            return
         if state.thread is not None and state.thread.is_alive():
             return
         state.stop_event.clear()
@@ -11662,16 +11698,10 @@ class ServerManager:
                 _server_display(entry), len(self.states), MAX_SERVERS, note)
 
     def remove_server(self, host, requester):
-        raw_host = str(host or '').strip()
-        if not raw_host:
-            return False, '[!] server address is empty'
         try:
-            parsed_host, _port, _scheme = _parse_address(raw_host)
-            req_key = _normalize_server_host(parsed_host)
-        except (ValueError, OSError):
-            req_key = _normalize_server_host(raw_host)
-        if not req_key:
-            return False, '[!] server address is empty'
+            req_key = _server_request_key(host)
+        except ValueError as e:
+            return False, '[!] {}'.format(e)
         with self.lock:
             found_key = None
             for key in self.states:
@@ -11691,6 +11721,80 @@ class ServerManager:
             return True, '[+] server removed: {} ({} filled){}'.format(
                 _server_display(state.entry), len(self.states), note)
 
+    def disable_server(self, host, requester):
+        """Stop knocking at one host; the entry stays saved and listed."""
+        try:
+            req_key = _server_request_key(host)
+        except ValueError as e:
+            return False, '[!] {}'.format(e)
+        with self.lock:
+            # Host-only matching is the rule for remove/disable/enable.  A
+            # normal list has one entry per host, but iterating also disables
+            # every entry sharing the address if a hand-edited config ever
+            # carries more than one scheme/port for it.
+            targets = [state for state in self.states.values()
+                       if state.key == req_key]
+            if not targets:
+                return False, '[!] this ip address is not in the list'
+            if requester is not None and req_key == requester.key:
+                return False, '[!] you cannot disable your own server ip'
+            # Two controllers can race to disable each other.  The first
+            # request stops the other link; a request that was already read
+            # from that dying link must not disable the survivor too.
+            if (requester is not None
+                    and (not _server_enabled(requester.entry)
+                         or requester.stop_event.is_set())):
+                return False, '[!] this server is disabled'
+            for state in targets:
+                state.entry['enabled'] = False
+            saved, err = self._save_locked()
+            for state in targets:
+                self._stop_locked(state)
+            note = '' if saved else ' (not saved: {})'.format(err)
+            count = '' if len(targets) == 1 else ' ({} entries)'.format(
+                len(targets))
+            return True, '[+] server disabled: {}{} ({}/{} filled){}'.format(
+                _server_display(targets[0].entry), count,
+                len(self.states), MAX_SERVERS, note)
+
+    def enable_server(self, host, requester=None):
+        """Allow knocking at one saved host again and start its link now."""
+        try:
+            req_key = _server_request_key(host)
+        except ValueError as e:
+            return False, '[!] {}'.format(e)
+        with self.lock:
+            targets = [state for state in self.states.values()
+                       if state.key == req_key]
+            if not targets:
+                return False, '[!] this ip address is not in the list'
+            if not any(not _server_enabled(state.entry) for state in targets):
+                return True, '[i] server enabled: {} (it was already enabled)'.format(
+                    _server_display(targets[0].entry))
+            for state in targets:
+                state.entry['enabled'] = True
+            saved, err = self._save_locked()
+            for state in targets:
+                thread = state.thread
+                alive = (thread is not None and thread.ident is not None
+                         and thread.is_alive())
+                if alive:
+                    # Its old thread may still be in its finally cleanup.
+                    # Give the new link a fresh state so that cleanup cannot
+                    # close the new socket or cancel the new job maps.
+                    self._stop_locked(state)
+                    fresh = LinkState(state.entry)
+                    self.states[state.key] = fresh
+                    self._start_locked(fresh)
+                else:
+                    self._start_locked(state)
+            note = '' if saved else ' (not saved: {})'.format(err)
+            count = '' if len(targets) == 1 else ' ({} entries)'.format(
+                len(targets))
+            return True, '[+] server enabled: {}{} ({}/{} filled){}'.format(
+                _server_display(targets[0].entry), count,
+                len(self.states), MAX_SERVERS, note)
+
     def _stop_locked(self, state):
         state.stop_event.set()
         sock = state.sock
@@ -11709,15 +11813,17 @@ class ServerManager:
             items = list(self.states.values())
             lines = ['servers ({}/{}):'.format(len(items), MAX_SERVERS)]
             for index, state in enumerate(items, 1):
+                enabled = _server_enabled(state.entry)
                 marks = []
                 if requester is not None and state.key == requester.key:
                     marks.append('this controller')
-                if (state.exited.is_set()
-                        or (state.thread is not None
-                            and state.thread.ident is not None
-                            and not state.thread.is_alive())):
+                marks.append('enabled' if enabled else 'disabled')
+                if (enabled and (state.exited.is_set()
+                                 or (state.thread is not None
+                                     and state.thread.ident is not None
+                                     and not state.thread.is_alive()))):
                     marks.append('stopped')
-                suffix = '  [{}]'.format(', '.join(marks)) if marks else ''
+                suffix = '  [{}]'.format(', '.join(marks))
                 lines.append('  {}. {}{}'.format(
                     index, _server_display(state.entry), suffix))
             return '[+] ' + '\n'.join(lines)
@@ -11733,7 +11839,8 @@ class ServerManager:
             # config file that could not be written.  With one server the
             # direct-target mode is an exact fallback.
             fallback = (dict(entries[0])
-                        if (not saved and len(entries) == 1) else None)
+                        if (not saved and len(entries) == 1
+                            and _server_enabled(entries[0])) else None)
         if saved or fallback is None:
             report = install_autostart('', '', silent=True)
         else:
@@ -11786,10 +11893,13 @@ class ServerManager:
                     self.states[key] = state
                     self._start_locked(state)
                     continue
-                changed = _server_display(state.entry) != _server_display(entry)
-                dead = (state.thread is None
-                        or (state.thread.ident is not None
-                            and not state.thread.is_alive()))
+                enabled_now = _server_enabled(entry)
+                changed = (_server_display(state.entry) != _server_display(entry)
+                           or _server_enabled(state.entry) != enabled_now)
+                dead = (enabled_now and
+                        (state.thread is None
+                         or (state.thread.ident is not None
+                             and not state.thread.is_alive())))
                 if changed or (dead and not state.exited.is_set()):
                     # Never reuse a LinkState whose old thread may still be
                     # cleaning up: its finally block could close the new socket
@@ -11869,11 +11979,12 @@ def _serve_connection(state):
     entry = state.entry
     display = _server_display(entry)
     failures = 0
-    while not state.stop_event.is_set() and not state.exited.is_set():
+    while (not state.stop_event.is_set() and not state.exited.is_set()
+           and _server_enabled(entry)):
         sock = None
         # Keep trying until the controller is up, so the start order does not
-        # matter.  Only stop/remove or a controller 'exit' ends this link.
-        while not state.stop_event.is_set():
+        # matter.  Only stop/remove, disable or a controller 'exit' ends it.
+        while (not state.stop_event.is_set() and _server_enabled(entry)):
             try:
                 raw, _family, transport_label = _open_controller_connection(
                     entry.get('host'), int(entry.get('port') or 0),
@@ -11897,7 +12008,7 @@ def _serve_connection(state):
         # first and this check catches it.  Without this ordering the removal
         # could read state.sock as None and leave this link running.
         state.sock = sock
-        if state.stop_event.is_set():
+        if state.stop_event.is_set() or not _server_enabled(entry):
             try:
                 sock.close()
             except OSError:
@@ -11972,6 +12083,7 @@ def _receive_loop(state, sock):
                          'transfer_chunk', 'transfer_file_end',
                          'transfer_abort', 'transfer_end',
                          'server_add', 'server_remove', 'server_list',
+                         'server_disable', 'server_enable',
                          'persist', 'unpersist') \
                 and _is_canceled(req_id, state=state):
             why = _forget_canceled(req_id, state=state) or 'Ctrl+Z'
@@ -12128,7 +12240,8 @@ def _receive_loop(state, sock):
                        (sock, req_id), 'screenshot')
             continue
 
-        if mtype in ('server_add', 'server_remove', 'server_list'):
+        if mtype in ('server_add', 'server_remove', 'server_list',
+                     'server_disable', 'server_enable'):
             manager = ACTIVE_MANAGER
             if manager is None:
                 text = '[!] the server list is not available'
@@ -12138,6 +12251,10 @@ def _receive_loop(state, sock):
                                                msg.get('port'), state)
             elif mtype == 'server_remove':
                 _ok, text = manager.remove_server(msg.get('host'), state)
+            elif mtype == 'server_disable':
+                _ok, text = manager.disable_server(msg.get('host'), state)
+            elif mtype == 'server_enable':
+                _ok, text = manager.enable_server(msg.get('host'), state)
             else:
                 text = manager.list_servers(state)
             send_msg(sock, {'type': 'output', 'id': req_id, 'data': text})
